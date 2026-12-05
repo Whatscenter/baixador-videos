@@ -1,5 +1,5 @@
 // Baixador de vídeos — função única do Supabase.
-// Segredo (Supabase > Edge Functions > Secrets): SCRAPECREATORS_API_KEY. Login: contas da tabela admins.
+// Segredos (Supabase > Edge Functions > Secrets): SCRAPECREATORS_API_KEY e ZERNIO_API_KEY. Login: contas da tabela admins.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -63,19 +63,128 @@ function lerPost(item: any) {
     likes: m.like_count ?? m.edge_media_preview_like?.count ?? m.edge_liked_by?.count ?? null,
     publicado_em: taken ? new Date(Number(taken) * 1000).toISOString() : null,
     video_origem: video ?? null,
-    thumb_origem: m.image_versions2?.candidates?.[0]?.url ?? m.display_url ?? m.thumbnail_src ?? m.thumbnail_url ?? null,
+    thumb_origem: m.image_versions2?.candidates?.[0]?.url ?? m.display_uri ?? m.display_url ?? m.thumbnail_src ?? m.thumbnail_url ?? null,
   };
 }
 
-async function sc(caminho: string, params: Record<string, string>) {
+async function sc(caminho: string, params: Record<string, string>, trim = true) {
   const chave = Deno.env.get("SCRAPECREATORS_API_KEY");
   if (!chave) throw new Error("Falta o segredo SCRAPECREATORS_API_KEY no Supabase");
-  const r = await fetch(`${SC}${caminho}?${new URLSearchParams({ ...params, trim: "true" })}`, {
+  const r = await fetch(`${SC}${caminho}?${new URLSearchParams(trim ? { ...params, trim: "true" } : params)}`, {
     headers: { "x-api-key": chave },
   });
   const t = await r.text();
   if (!r.ok) throw new Error(`ScrapeCreators ${r.status}: ${t.slice(0, 200)}`);
   return JSON.parse(t);
+}
+
+const ZB = "https://zernio.com/api/v1";
+async function zernio(caminho: string, init: RequestInit = {}) {
+  const chave = Deno.env.get("ZERNIO_API_KEY");
+  if (!chave) throw new Error("Falta o segredo ZERNIO_API_KEY no Supabase (chave da conta do Zernio do Instagram)");
+  const r = await fetch(`${ZB}${caminho}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json", ...(init.headers ?? {}) },
+  });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`Zernio ${r.status}: ${t.slice(0, 300)}`);
+  return t ? JSON.parse(t) : {};
+}
+
+// traduz o status do Zernio para o do app e guarda o link quando publicar
+function lerStatusZernio(post: any) {
+  const plat = post?.platforms?.[0] ?? {};
+  const s = String(post?.status ?? plat.status ?? "");
+  const ig_status = s === "published" ? "publicado"
+    : ["failed", "partial", "cancelled"].includes(s) ? "falhou"
+    : s === "scheduled" ? "agendado" : "publicando";
+  return { ig_status, ig_link: plat.platformPostUrl ?? null, ig_erro: plat.errorMessage ?? null };
+}
+
+async function atualizarStatusIg(p: any) {
+  if (!p.ig_post_id) return p;
+  const r = await zernio(`/posts/${p.ig_post_id}`);
+  const st = lerStatusZernio(r.post ?? r);
+  const campos: any = { ...st };
+  if (st.ig_status === "publicado") campos.postado = true;
+  await sb.from("bx_posts").update(campos).eq("id", p.id);
+  return { ...p, ...campos };
+}
+
+async function checarAgendados() {
+  const { data } = await sb.from("bx_posts").select("id, ig_post_id").in("ig_status", ["agendado", "publicando"])
+    .lt("ig_agendado_para", new Date().toISOString()).limit(10);
+  let n = 0;
+  for (const p of data ?? []) { try { await atualizarStatusIg(p); n++; } catch { /* tenta na próxima */ } }
+  return n;
+}
+
+async function postarIg(id: unknown, conta: string, legendaIn: string, quando: Date) {
+  const legenda = legendaIn.slice(0, 2200);
+  if (!conta) throw new Error("escolha a conta do Instagram");
+  if (isNaN(quando.getTime())) throw new Error("data de agendamento inválida");
+  const { data: p } = await sb.from("bx_posts").select("*").eq("id", id).single();
+  if (!p || p.status !== "baixado" || !p.arquivo) throw new Error("esse vídeo ainda não foi baixado");
+  if (p.ig_status && p.ig_status !== "falhou") throw new Error("esse vídeo já foi enviado para o Instagram");
+  const { data: link } = await sb.storage.from(BUCKET).createSignedUrl(p.arquivo, 7 * 86400);
+  if (!link?.signedUrl) throw new Error("não consegui gerar o link do vídeo");
+  try {
+    const r = await zernio("/posts", {
+      method: "POST",
+      headers: { "Idempotency-Key": `bx-${p.id}-${crypto.randomUUID()}` },
+      body: JSON.stringify({
+        content: legenda,
+        mediaItems: [{ type: "video", url: link.signedUrl }],
+        platforms: [{ platform: "instagram", accountId: conta }],
+        scheduledFor: quando.toISOString(),
+        timezone: "America/Fortaleza",
+      }),
+    });
+    const post = r.post ?? r;
+    const st = lerStatusZernio(post);
+    const campos = {
+      ...st, ig_post_id: post._id ?? post.id ?? null, ig_conta: conta,
+      ig_agendado_para: quando.toISOString(), ig_enviado_em: new Date().toISOString(),
+      guardar: true, postado: st.ig_status === "publicado",
+    };
+    await sb.from("bx_posts").update(campos).eq("id", p.id);
+    return { ...campos, legenda };
+  } catch (e) {
+    await sb.from("bx_posts").update({ ig_status: "falhou", ig_erro: String((e as Error).message).slice(0, 300) }).eq("id", p.id);
+    throw e;
+  }
+}
+
+// legenda no formato do perfil: os perfis de origem já usam o mesmo modelo (nome, gênero, duração, sinopse,
+// hashtags); só trocamos qualquer @ pelo nosso. O modelo aceita {legenda} e {autor}.
+function montarLegenda(modelo: string, p: any, meuArroba = "") {
+  let original = String(p.legenda ?? "").trim();
+  if (meuArroba) original = original.replace(/@[\w.]*[\w]/g, `@${meuArroba.replace(/^@/, "")}`);
+  return (modelo || "{legenda}").replaceAll("{legenda}", original).replaceAll("{autor}", p.autor ?? "").trim();
+}
+
+// enche os horários livres de hoje (Fortaleza) com os vídeos de mais views que ainda não foram postados
+async function agendarDia(cfg: any) {
+  if (!cfg.auto_ativo || !cfg.ig_conta) return { pulado: "postagem automática desligada" };
+  const agora = new Date();
+  const hojeLocal = new Date(agora.getTime() - 3 * 3600_000).toISOString().slice(0, 10);
+  const inicio = new Date(`${hojeLocal}T00:00:00-03:00`), fim = new Date(inicio.getTime() + 86400_000);
+  const { data: jaHoje } = await sb.from("bx_posts").select("ig_agendado_para").neq("ig_status", "falhou")
+    .gte("ig_agendado_para", inicio.toISOString()).lt("ig_agendado_para", fim.toISOString());
+  const ocupados = new Set((jaHoje ?? []).map((x) => new Date(x.ig_agendado_para).getTime()));
+  const livres = (cfg.auto_horarios as string[])
+    .map((h) => new Date(`${hojeLocal}T${h}:00-03:00`))
+    .filter((d) => d.getTime() > agora.getTime() + 5 * 60_000 && !ocupados.has(d.getTime()));
+  if (!livres.length) return { agendados: 0 };
+  const { data: cands } = await sb.from("bx_posts").select("*").eq("status", "baixado").is("ig_status", null)
+    .order("views", { ascending: false, nullsFirst: false }).order("criado_em", { ascending: false }).limit(livres.length);
+  let agendados = 0; const erros: string[] = [];
+  for (let i = 0; i < (cands ?? []).length; i++) {
+    const p = cands![i];
+    try { await postarIg(p.id, cfg.ig_conta, montarLegenda(cfg.modelo_legenda, p, cfg.ig_usuario ?? ""), livres[i]); agendados++; }
+    catch (e) { erros.push(String((e as Error).message).slice(0, 120)); }
+  }
+  return { agendados, livres: livres.length, erros };
 }
 
 async function config() {
@@ -93,9 +202,9 @@ async function checarPerfil(p: any, cfg: any) {
       if (!uid) throw new Error("não achei esse @ no Instagram");
       await sb.from("bx_perfis").update({ user_id: uid }).eq("id", p.id);
     }
-    const dados = await sc("/v1/instagram/user/reels", { user_id: uid });
+    const dados = await sc("/v1/instagram/user/reels", { user_id: uid }, false);
     const itens = acharItens(dados);
-    await sb.from("bx_config").update({ debug: { quando: new Date(), perfil: p.usuario, chaves: Object.keys(dados ?? {}), exemplo: JSON.stringify(itens[0] ?? dados).slice(0, 3000) } }).eq("id", 1);
+    await sb.from("bx_config").update({ debug: { quando: new Date(), perfil: p.usuario, chaves: Object.keys(dados ?? {}), campos: Object.keys(itens[0] ?? {}), exemplo: JSON.stringify(itens[0] ?? dados).slice(0, 3000) } }).eq("id", 1);
 
     const posts = itens.map(lerPost).filter((x) => x.post_id && x.video_origem);
     // na primeira checagem, só os mais recentes; depois, tudo que for novo
@@ -117,7 +226,7 @@ async function checarPerfil(p: any, cfg: any) {
 async function postPorLink(url: string) {
   if (/kwai|kw\.ai/i.test(url)) return await kwaiPorLink(url);
   if (!/instagram\.com/i.test(url)) throw new Error("por enquanto: links do Instagram ou do Kwai");
-  const dados = await sc("/v1/instagram/post", { url });
+  const dados = await sc("/v1/instagram/post", { url }, false);
   const item = achar(dados, ["xdt_shortcode_media", "shortcode_media", "media"]) ?? dados?.data ?? dados;
   const x = lerPost(item);
   if (!x.video_origem) throw new Error("esse post não tem vídeo");
@@ -197,8 +306,11 @@ async function limpar(cfg: any) {
   const corte = new Date(Date.now() - cfg.dias_guardar * 86400_000).toISOString();
   const { data } = await sb.from("bx_posts").select("id, arquivo, thumb").eq("status", "baixado").eq("guardar", false)
     .lt("criado_em", corte).limit(100);
-  for (const p of data ?? []) await apagar(p);
-  return data?.length ?? 0;
+  const { data: emUso } = await sb.from("bx_posts").select("id").in("ig_status", ["agendado", "publicando"]);
+  const reservados = new Set((emUso ?? []).map((x) => x.id));
+  const lista = (data ?? []).filter((p) => !reservados.has(p.id));
+  for (const p of lista) await apagar(p);
+  return lista.length;
 }
 
 async function apagar(p: any) {
@@ -224,13 +336,55 @@ Deno.serve(async (req) => {
   // rotinas automáticas (pg_cron)
   if (acao?.startsWith("cron_")) {
     if (corpo.secret !== cfg.cron_secret) return json({ erro: "não autorizado" }, 401);
-    if (acao === "cron_checar") {
-      const { data: perfis } = await sb.from("bx_perfis").select("*").eq("ativo", true);
-      const res = [];
-      for (const p of perfis ?? []) res.push(await checarPerfil(p, cfg));
-      return json({ ok: true, res });
+    try {
+      if (acao === "cron_checar") {
+        const { data: perfis } = await sb.from("bx_perfis").select("*").eq("ativo", true);
+        const res = [];
+        for (const p of perfis ?? []) res.push(await checarPerfil(p, cfg));
+        return json({ ok: true, res });
+      }
+      if (acao === "cron_processar") return json({ ok: true, ...(await processar(3)), limpos: await limpar(cfg), ig: await checarAgendados().catch(() => 0) });
+      if (acao === "cron_agendar") return json({ ok: true, ...(await agendarDia(cfg)) });
+      // prévia do que a rotina agendaria hoje, sem postar nada
+      if (acao === "cron_previa") {
+        const { data: cands } = await sb.from("bx_posts").select("id, autor, views, legenda").eq("status", "baixado").is("ig_status", null)
+          .order("views", { ascending: false, nullsFirst: false }).limit(7);
+        return json({ ativo: cfg.auto_ativo, conta: cfg.ig_usuario, horarios: cfg.auto_horarios,
+          videos: (cands ?? []).map((p) => ({ id: p.id, autor: p.autor, views: p.views, legenda: montarLegenda(cfg.modelo_legenda, p, cfg.ig_usuario ?? "") })) });
+      }
+      // diagnóstico (só com o segredo da rotina): contas do Zernio e últimas legendas de um @
+      // rotina diária do Claude: lista o que dá para postar e o que já está agendado
+      if (acao === "cron_candidatos") {
+        const { data: cands } = await sb.from("bx_posts").select("id, autor, url, views, likes, publicado_em, legenda")
+          .eq("status", "baixado").is("ig_status", null).order("publicado_em", { ascending: false }).limit(60);
+        const { data: agend } = await sb.from("bx_posts").select("id, autor, ig_agendado_para, ig_status")
+          .in("ig_status", ["agendado", "publicando"]).order("ig_agendado_para");
+        const { data: pend } = await sb.from("bx_posts").select("id").eq("status", "pendente");
+        return json({ conta: cfg.ig_usuario, horarios: cfg.auto_horarios, candidatos: cands ?? [], agendados: agend ?? [], baixando: pend?.length ?? 0 });
+      }
+      // rotina diária do Claude: agenda um vídeo com a legenda já escrita no formato do perfil
+      if (acao === "cron_postar") {
+        const quando = new Date(String(corpo.quando ?? ""));
+        if (quando.getTime() < Date.now() + 2 * 60_000) return json({ erro: "horário já passou" }, 400);
+        const r = await postarIg(corpo.id, cfg.ig_conta ?? "", String(corpo.legenda ?? ""), quando);
+        return json({ ok: true, id: corpo.id, ...r });
+      }
+      if (acao === "cron_ig_contas") {
+        const r = await zernio("/accounts?platform=instagram");
+        return json({ contas: (r.accounts ?? []).map((x: any) => ({ id: x._id, usuario: x.username, ativo: x.isActive })) });
+      }
+      if (acao === "cron_ultimas_legendas") {
+        const perfil = await sc("/v1/instagram/profile", { handle: String(corpo.usuario ?? "") }, false);
+        const edges = achar(perfil, ["edge_owner_to_timeline_media"])?.edges ?? [];
+        const legendas = edges.slice(0, 5).map((e: any) => ({
+          code: e.node?.shortcode, video: !!e.node?.is_video,
+          legenda: e.node?.edge_media_to_caption?.edges?.[0]?.node?.text ?? "",
+        }));
+        return json({ legendas, chaves: Object.keys(perfil?.data?.user ?? perfil ?? {}).slice(0, 40) });
+      }
+    } catch (e) {
+      return json({ erro: String((e as Error)?.message ?? e) }, 500);
     }
-    if (acao === "cron_processar") return json({ ok: true, ...(await processar(3)), limpos: await limpar(cfg) });
     return json({ erro: "ação desconhecida" }, 400);
   }
 
@@ -255,7 +409,8 @@ Deno.serve(async (req) => {
           baixar_url: await assinar(p.arquivo, `${p.autor ?? "video"}_${p.post_id}.mp4`),
         })));
         const { data: uso } = await sb.rpc("bx_uso");
-        return json({ perfis, posts: comLinks, uso_bytes: uso ?? 0, dias_guardar: cfg.dias_guardar });
+        return json({ perfis, posts: comLinks, uso_bytes: uso ?? 0, dias_guardar: cfg.dias_guardar,
+          auto: { ativo: cfg.auto_ativo, horarios: cfg.auto_horarios, ig_conta: cfg.ig_conta, ig_usuario: cfg.ig_usuario, modelo_legenda: cfg.modelo_legenda } });
       }
       case "add_perfil": {
         const usuario = String(corpo.usuario ?? "").trim().replace(/^@/, "").replace(/.*instagram\.com\//, "").replace(/[/?].*$/, "").toLowerCase();
@@ -307,6 +462,38 @@ Deno.serve(async (req) => {
         const { data: p } = await sb.from("bx_posts").select("id, arquivo, thumb").eq("id", corpo.id).single();
         if (p) await apagar(p);
         return json({ ok: true });
+      }
+      case "ig_contas": {
+        const r = await zernio("/accounts?platform=instagram");
+        const lista = (r.accounts ?? r.data ?? []).filter((a: any) => a.platform === "instagram" && a.isActive !== false);
+        return json({ contas: lista.map((a: any) => ({ id: a._id ?? a.id, usuario: a.username ?? a.displayName })) });
+      }
+      case "postar_ig": {
+        const r = await postarIg(corpo.id, String(corpo.conta_id ?? ""), String(corpo.legenda ?? ""),
+          corpo.agendar_em ? new Date(`${String(corpo.agendar_em).slice(0, 16)}:00-03:00`) : new Date(Date.now() + 2 * 60_000));
+        return json({ ok: true, ...r });
+      }
+      case "ig_status": {
+        const { data: p } = await sb.from("bx_posts").select("*").eq("id", corpo.id).single();
+        if (!p?.ig_post_id) return json({ erro: "esse vídeo não foi enviado ao Instagram" }, 400);
+        const atual = await atualizarStatusIg(p);
+        return json({ ok: true, ig_status: atual.ig_status, ig_link: atual.ig_link, ig_erro: atual.ig_erro });
+      }
+      case "auto_config": {
+        const campos: any = {};
+        if ("auto_ativo" in corpo) campos.auto_ativo = !!corpo.auto_ativo;
+        if ("ig_conta" in corpo) campos.ig_conta = String(corpo.ig_conta || "") || null;
+        if ("ig_usuario" in corpo) campos.ig_usuario = String(corpo.ig_usuario || "").replace(/^@/, "") || null;
+        if ("modelo_legenda" in corpo) campos.modelo_legenda = String(corpo.modelo_legenda || "{legenda}").slice(0, 2200);
+        if (Array.isArray(corpo.auto_horarios)) campos.auto_horarios = corpo.auto_horarios.filter((x: string) => /^\d{2}:\d{2}$/.test(x)).slice(0, 12);
+        if (Object.keys(campos).length) await sb.from("bx_config").update(campos).eq("id", 1);
+        const { data } = await sb.from("bx_config").select("auto_ativo, auto_horarios, ig_conta, ig_usuario, modelo_legenda").eq("id", 1).single();
+        return json({ ok: true, ...data });
+      }
+      case "agendar_agora": return json({ ok: true, ...(await agendarDia(await config())) });
+      case "previa_legenda": {
+        const { data: p } = await sb.from("bx_posts").select("legenda, autor").eq("id", corpo.id).single();
+        return json({ legenda: montarLegenda(String(corpo.modelo ?? cfg.modelo_legenda), p ?? {}, cfg.ig_usuario ?? "") });
       }
       case "debug": return json({ debug: cfg.debug });
       default: return json({ erro: "ação desconhecida" }, 400);
