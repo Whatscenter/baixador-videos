@@ -20,3 +20,11 @@ alter table public.bx_config add column if not exists modelo_exemplo text;  -- �
 -- 8 horários do dia, 12 reels por perfil na fila; varredura às 04:13 (Fortaleza) para estar tudo baixado antes das 06:45
 update public.bx_config set max_por_perfil = 12, auto_horarios = '{06:45,09:43,11:57,13:57,15:25,17:49,20:33,22:43}' where id = 1;
 select cron.alter_job((select jobid from cron.job where jobname = 'baixador-checar'), schedule := '13 7 * * *');
+
+-- Imagens (foto/carrossel) e horários das imagens
+alter table public.bx_posts
+  add column if not exists tipo text not null default 'reel',   -- reel | imagem
+  add column if not exists midias text[],                         -- caminhos das imagens no storage
+  add column if not exists midias_origem text[];
+alter table public.bx_config
+  add column if not exists img_horarios text[] not null default '{05:20,08:14,10:50,12:57,16:37,19:11,21:38}';

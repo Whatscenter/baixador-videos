@@ -126,15 +126,20 @@ async function postarIg(id: unknown, conta: string, legendaIn: string, quando: D
   const { data: p } = await sb.from("bx_posts").select("*").eq("id", id).single();
   if (!p || p.status !== "baixado" || !p.arquivo) throw new Error("esse vídeo ainda não foi baixado");
   if (p.ig_status && p.ig_status !== "falhou") throw new Error("esse vídeo já foi enviado para o Instagram");
-  const { data: link } = await sb.storage.from(BUCKET).createSignedUrl(p.arquivo, 7 * 86400);
-  if (!link?.signedUrl) throw new Error("não consegui gerar o link do vídeo");
+  const caminhos: string[] = p.tipo === "imagem" ? (p.midias ?? [p.arquivo]) : [p.arquivo];
+  const mediaItems = [];
+  for (const c of caminhos) {
+    const { data: link } = await sb.storage.from(BUCKET).createSignedUrl(c, 7 * 86400);
+    if (!link?.signedUrl) throw new Error("não consegui gerar o link da mídia");
+    mediaItems.push({ type: p.tipo === "imagem" ? "image" : "video", url: link.signedUrl });
+  }
   try {
     const r = await zernio("/posts", {
       method: "POST",
       headers: { "Idempotency-Key": `bx-${p.id}-${crypto.randomUUID()}` },
       body: JSON.stringify({
         content: legenda,
-        mediaItems: [{ type: "video", url: link.signedUrl }],
+        mediaItems,
         platforms: [{ platform: "instagram", accountId: conta }],
         scheduledFor: quando.toISOString(),
         timezone: "America/Fortaleza",
@@ -193,22 +198,40 @@ async function config() {
 }
 
 // ---------------------------------------------------------------- Instagram
+// posts de imagem (foto única ou carrossel) que vêm no perfil
+function lerImagens(perfil: any) {
+  const edges = achar(perfil, ["edge_owner_to_timeline_media"])?.edges ?? [];
+  return edges.map((e: any) => e.node ?? e).filter((n: any) => n && !n.is_video).map((n: any) => {
+    const filhos = n.edge_sidecar_to_children?.edges?.map((c: any) => c.node).filter((c: any) => c && !c.is_video) ?? [];
+    const urls = (filhos.length ? filhos.map((c: any) => c.display_url) : [n.display_url]).filter(Boolean).slice(0, 10);
+    return {
+      post_id: n.shortcode, url: n.shortcode ? `https://www.instagram.com/p/${n.shortcode}/` : null,
+      legenda: n.edge_media_to_caption?.edges?.[0]?.node?.text ?? "",
+      likes: n.edge_liked_by?.count ?? n.edge_media_preview_like?.count ?? null, views: null,
+      publicado_em: n.taken_at_timestamp ? new Date(n.taken_at_timestamp * 1000).toISOString() : null,
+      thumb_origem: urls[0] ?? null, midias_origem: urls, tipo: "imagem", video_origem: null,
+    };
+  }).filter((x: any) => x.post_id && x.midias_origem.length);
+}
+
 async function checarPerfil(p: any, cfg: any) {
   try {
     let uid = p.user_id;
+    // o perfil traz os 12 últimos posts (usamos as imagens) e o id do usuário
+    const perfil = await sc("/v1/instagram/profile", { handle: p.usuario }, false);
     if (!uid) {
-      const perfil = await sc("/v1/instagram/profile", { handle: p.usuario });
       uid = String(achar(perfil, ["id", "pk", "user_id"]) ?? "");
       if (!uid) throw new Error("não achei esse @ no Instagram");
       await sb.from("bx_perfis").update({ user_id: uid }).eq("id", p.id);
     }
+    const imagens = lerImagens(perfil);
     const dados = await sc("/v1/instagram/user/reels", { user_id: uid }, false);
     const itens = acharItens(dados);
     await sb.from("bx_config").update({ debug: { quando: new Date(), perfil: p.usuario, chaves: Object.keys(dados ?? {}), campos: Object.keys(itens[0] ?? {}), exemplo: JSON.stringify(itens[0] ?? dados).slice(0, 3000) } }).eq("id", 1);
 
-    const posts = itens.map(lerPost).filter((x) => x.post_id && x.video_origem);
+    const posts = itens.map(lerPost).filter((x) => x.post_id && x.video_origem).map((x) => ({ ...x, tipo: "reel" }));
     // na primeira checagem, só os mais recentes; depois, tudo que for novo
-    const lista = p.ultima_checagem ? posts : posts.slice(0, cfg.max_por_perfil);
+    const lista = [...(p.ultima_checagem ? posts : posts.slice(0, cfg.max_por_perfil)), ...imagens];
     const linhas = lista.map((x) => ({ ...x, autor: x.autor ?? p.usuario, perfil_id: p.id, plataforma: "instagram" }));
     let novos = 0;
     if (linhas.length) {
@@ -216,7 +239,7 @@ async function checarPerfil(p: any, cfg: any) {
       novos = data?.length ?? 0;
     }
     await sb.from("bx_perfis").update({ ultima_checagem: new Date().toISOString(), ultimo_erro: null }).eq("id", p.id);
-    return { usuario: p.usuario, encontrados: posts.length, novos };
+    return { usuario: p.usuario, encontrados: posts.length, imagens: imagens.length, novos };
   } catch (e) {
     await sb.from("bx_perfis").update({ ultima_checagem: new Date().toISOString(), ultimo_erro: String(e).slice(0, 300) }).eq("id", p.id);
     return { usuario: p.usuario, erro: String(e) };
@@ -271,6 +294,21 @@ async function baixarArquivo(url: string, referer?: string) {
 async function processarUm(p: any) {
   try {
     const pasta = `${p.plataforma}/${(p.autor ?? "link").replace(/[^\w.\-]/g, "")}`;
+    if (p.tipo === "imagem") {
+      const midias: string[] = [];
+      const urls: string[] = p.midias_origem ?? [];
+      for (let i = 0; i < urls.length; i++) {
+        const img = await baixarArquivo(urls[i]);
+        if (img.length < 5_000) throw new Error("imagem veio vazia");
+        const caminho = `${pasta}/${p.post_id}_${i + 1}.jpg`;
+        const up = await sb.storage.from(BUCKET).upload(caminho, img, { contentType: "image/jpeg", upsert: true });
+        if (up.error) throw up.error;
+        midias.push(caminho);
+      }
+      if (!midias.length) throw new Error("post sem imagem");
+      await sb.from("bx_posts").update({ status: "baixado", midias, arquivo: midias[0], thumb: midias[0], erro: null }).eq("id", p.id);
+      return true;
+    }
     const video = await baixarArquivo(p.video_origem, p.url ?? undefined);
     if (video.length < 30_000) throw new Error("arquivo de vídeo veio vazio");
     const arquivo = `${pasta}/${p.post_id}.mp4`;
@@ -304,8 +342,12 @@ async function processar(limite = 3) {
 
 async function limpar(cfg: any) {
   const corte = new Date(Date.now() - cfg.dias_guardar * 86400_000).toISOString();
-  const { data } = await sb.from("bx_posts").select("id, arquivo, thumb").eq("status", "baixado").eq("guardar", false)
-    .lt("criado_em", corte).limit(100);
+  const corte2 = new Date(Date.now() - 2 * 86400_000).toISOString();
+  const { data: velhos } = await sb.from("bx_posts").select("id, arquivo, thumb, midias").eq("status", "baixado").eq("guardar", false)
+    .is("ig_status", null).lt("criado_em", corte).limit(100);
+  const { data: postados } = await sb.from("bx_posts").select("id, arquivo, thumb, midias").eq("status", "baixado")
+    .in("ig_status", ["publicado", "falhou"]).lt("ig_agendado_para", corte2).limit(100);
+  const data = [...(velhos ?? []), ...(postados ?? [])];
   const { data: emUso } = await sb.from("bx_posts").select("id").in("ig_status", ["agendado", "publicando"]);
   const reservados = new Set((emUso ?? []).map((x) => x.id));
   const lista = (data ?? []).filter((p) => !reservados.has(p.id));
@@ -314,7 +356,7 @@ async function limpar(cfg: any) {
 }
 
 async function apagar(p: any) {
-  const arqs = [p.arquivo, p.thumb].filter(Boolean);
+  const arqs = [...new Set([p.arquivo, p.thumb, ...(p.midias ?? [])].filter(Boolean))];
   if (arqs.length) await sb.storage.from(BUCKET).remove(arqs);
   await sb.from("bx_posts").update({ status: "apagado", arquivo: null, thumb: null }).eq("id", p.id);
 }
@@ -343,7 +385,7 @@ Deno.serve(async (req) => {
         for (const p of perfis ?? []) res.push(await checarPerfil(p, cfg));
         return json({ ok: true, res });
       }
-      if (acao === "cron_processar") return json({ ok: true, ...(await processar(3)), limpos: await limpar(cfg), ig: await checarAgendados().catch(() => 0) });
+      if (acao === "cron_processar") return json({ ok: true, ...(await processar(6)), limpos: await limpar(cfg), ig: await checarAgendados().catch(() => 0) });
       if (acao === "cron_agendar") return json({ ok: true, ...(await agendarDia(cfg)) });
       // prévia do que a rotina agendaria hoje, sem postar nada
       if (acao === "cron_previa") {
@@ -355,12 +397,16 @@ Deno.serve(async (req) => {
       // diagnóstico (só com o segredo da rotina): contas do Zernio e últimas legendas de um @
       // rotina diária do Claude: lista o que dá para postar e o que já está agendado
       if (acao === "cron_candidatos") {
-        const { data: cands } = await sb.from("bx_posts").select("id, autor, url, views, likes, publicado_em, legenda")
+        const { data: cands } = await sb.from("bx_posts").select("id, tipo, autor, url, views, likes, publicado_em, legenda")
           .eq("status", "baixado").is("ig_status", null).order("publicado_em", { ascending: false }).limit(60);
-        const { data: agend } = await sb.from("bx_posts").select("id, autor, ig_agendado_para, ig_status")
+        const { data: agend } = await sb.from("bx_posts").select("id, tipo, autor, legenda, ig_agendado_para, ig_status")
           .in("ig_status", ["agendado", "publicando"]).order("ig_agendado_para");
         const { data: pend } = await sb.from("bx_posts").select("id").eq("status", "pendente");
-        return json({ conta: cfg.ig_usuario, horarios: cfg.auto_horarios, candidatos: cands ?? [], agendados: agend ?? [], baixando: pend?.length ?? 0 });
+        const { data: recentes } = await sb.from("bx_posts").select("legenda, ig_agendado_para").in("ig_status", ["publicado", "agendado", "publicando"])
+          .gte("ig_agendado_para", new Date(Date.now() - 4 * 86400_000).toISOString());
+        return json({ conta: cfg.ig_usuario, horarios_reel: cfg.auto_horarios, horarios_imagem: cfg.img_horarios, modelo: cfg.modelo_exemplo,
+          candidatos: cands ?? [], agendados: agend ?? [], ja_postados_4_dias: (recentes ?? []).map((r) => String(r.legenda ?? "").split("\n").find((l) => /Nome d[oa]/.test(l)) ?? ""),
+          baixando: pend?.length ?? 0 });
       }
       // rotina diária do Claude: agenda um vídeo com a legenda já escrita no formato do perfil
       if (acao === "cron_postar") {
@@ -405,8 +451,8 @@ Deno.serve(async (req) => {
         const comLinks = await Promise.all((posts ?? []).map(async (p) => ({
           ...p,
           thumb_url: await assinar(p.thumb),
-          video_url: await assinar(p.arquivo),
-          baixar_url: await assinar(p.arquivo, `${p.autor ?? "video"}_${p.post_id}.mp4`),
+          video_url: p.tipo === "imagem" ? null : await assinar(p.arquivo),
+          baixar_url: await assinar(p.arquivo, `${p.autor ?? "video"}_${p.post_id}.${p.tipo === "imagem" ? "jpg" : "mp4"}`),
         })));
         const { data: uso } = await sb.rpc("bx_uso");
         return json({ perfis, posts: comLinks, uso_bytes: uso ?? 0, dias_guardar: cfg.dias_guardar,
@@ -459,7 +505,7 @@ Deno.serve(async (req) => {
         return json({ ok: baixou });
       }
       case "apagar": {
-        const { data: p } = await sb.from("bx_posts").select("id, arquivo, thumb").eq("id", corpo.id).single();
+        const { data: p } = await sb.from("bx_posts").select("id, arquivo, thumb, midias").eq("id", corpo.id).single();
         if (p) await apagar(p);
         return json({ ok: true });
       }
