@@ -214,6 +214,52 @@ function lerImagens(perfil: any) {
   }).filter((x: any) => x.post_id && x.midias_origem.length);
 }
 
+// itens do /v2/instagram/user/posts: media_type 1 = foto, 2 = vídeo, 8 = carrossel
+function lerItemFeed(item: any) {
+  const m = item?.media ?? item?.node ?? item;
+  const tipoMidia = Number(m?.media_type ?? 0);
+  if (tipoMidia === 2 || m?.video_versions?.length) {
+    const r = lerPost(m);
+    return r.video_origem ? { ...r, tipo: "reel" } : null;
+  }
+  const filhos = m?.carousel_media ?? [];
+  if (filhos.some((c: any) => Number(c.media_type) === 2)) return null; // carrossel com vídeo: pula
+  const urls = (filhos.length ? filhos : [m]).map((c: any) => c.image_versions2?.candidates?.[0]?.url ?? c.display_url).filter(Boolean).slice(0, 10);
+  if (!urls.length || !m?.code) return null;
+  const taken = m.taken_at ?? m.taken_at_timestamp;
+  return {
+    post_id: m.code, url: `https://www.instagram.com/p/${m.code}/`,
+    legenda: typeof m.caption === "string" ? m.caption : m.caption?.text ?? "",
+    likes: m.like_count ?? null, views: null, autor: m.user?.username ?? null,
+    publicado_em: taken ? new Date(Number(taken) * 1000).toISOString() : null,
+    thumb_origem: urls[0], midias_origem: urls, tipo: "imagem", video_origem: null,
+  };
+}
+
+// conteúdo mais antigo: segue a paginação do perfil a partir de onde parou (1 crédito por página)
+async function buscarAntigos(p: any, paginas = 1) {
+  if (p.cursor_antigo === "FIM") return { usuario: p.usuario, vistos: 0, novos: 0, fim: true };
+  let cursor = p.cursor_antigo ?? "";
+  let novos = 0, vistos = 0, fim = false;
+  for (let i = 0; i < paginas; i++) {
+    const params: Record<string, string> = { handle: p.usuario };
+    if (cursor) params.next_max_id = cursor;
+    const r = await sc("/v2/instagram/user/posts", params, false);
+    const itens = r.items ?? r.data?.items ?? acharItens(r);
+    const linhas = itens.map(lerItemFeed).filter(Boolean)
+      .map((x: any) => ({ ...x, autor: x.autor ?? p.usuario, perfil_id: p.id, plataforma: "instagram" }));
+    vistos += itens.length;
+    if (linhas.length) {
+      const { data } = await sb.from("bx_posts").upsert(linhas, { onConflict: "plataforma,post_id", ignoreDuplicates: true }).select("id");
+      novos += data?.length ?? 0;
+    }
+    cursor = r.next_max_id ?? r.data?.next_max_id ?? "";
+    if (!cursor || r.more_available === false) { fim = true; break; }
+  }
+  await sb.from("bx_perfis").update({ cursor_antigo: fim ? "FIM" : cursor }).eq("id", p.id);
+  return { usuario: p.usuario, vistos, novos, fim };
+}
+
 async function checarPerfil(p: any, cfg: any) {
   try {
     let uid = p.user_id;
@@ -415,6 +461,13 @@ Deno.serve(async (req) => {
         const r = await postarIg(corpo.id, cfg.ig_conta ?? "", String(corpo.legenda ?? ""), quando);
         return json({ ok: true, id: corpo.id, ...r });
       }
+      if (acao === "cron_buscar_antigos") {
+        const { data: perfis } = await sb.from("bx_perfis").select("*").eq("ativo", true);
+        const alvo = (perfis ?? []).filter((x) => !corpo.usuario || x.usuario === corpo.usuario);
+        const res = [];
+        for (const p of alvo) { try { res.push(await buscarAntigos(p, Math.min(Number(corpo.paginas ?? 1), 3))); } catch (e) { res.push({ usuario: p.usuario, erro: String(e) }); } }
+        return json({ ok: true, res });
+      }
       if (acao === "cron_ig_contas") {
         const r = await zernio("/accounts?platform=instagram");
         return json({ contas: (r.accounts ?? []).map((x: any) => ({ id: x._id, usuario: x.username, ativo: x.isActive })) });
@@ -450,7 +503,8 @@ Deno.serve(async (req) => {
           .order("criado_em", { ascending: false }).limit(150);
         const comLinks = await Promise.all((posts ?? []).map(async (p) => ({
           ...p,
-          thumb_url: await assinar(p.thumb),
+          midias_urls: p.tipo === "imagem" ? await Promise.all((p.midias ?? []).map((m: string) => assinar(m))) : null,
+          thumb_url: (await assinar(p.thumb)) ?? p.thumb_origem ?? null,
           video_url: p.tipo === "imagem" ? null : await assinar(p.arquivo),
           baixar_url: await assinar(p.arquivo, `${p.autor ?? "video"}_${p.post_id}.${p.tipo === "imagem" ? "jpg" : "mp4"}`),
         })));
@@ -540,6 +594,12 @@ Deno.serve(async (req) => {
       case "previa_legenda": {
         const { data: p } = await sb.from("bx_posts").select("legenda, autor").eq("id", corpo.id).single();
         return json({ legenda: montarLegenda(String(corpo.modelo ?? cfg.modelo_legenda), p ?? {}, cfg.ig_usuario ?? "") });
+      }
+      case "buscar_antigos": {
+        const { data: perfis } = await sb.from("bx_perfis").select("*").eq("ativo", true);
+        const res = [];
+        for (const p of perfis ?? []) { try { res.push(await buscarAntigos(p, 1)); } catch (e) { res.push({ usuario: p.usuario, erro: String(e) }); } }
+        return json({ ok: true, res });
       }
       case "debug": return json({ debug: cfg.debug });
       default: return json({ erro: "ação desconhecida" }, 400);

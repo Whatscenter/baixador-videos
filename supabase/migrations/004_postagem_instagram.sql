@@ -28,3 +28,4 @@ alter table public.bx_posts
   add column if not exists midias_origem text[];
 alter table public.bx_config
   add column if not exists img_horarios text[] not null default '{05:20,08:14,10:50,12:57,16:37,19:11,21:38}';
+alter table public.bx_perfis add column if not exists cursor_antigo text;  -- onde parou a busca de conteúdo antigo (/v2/instagram/user/posts)
